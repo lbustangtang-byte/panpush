@@ -221,3 +221,23 @@ class TestChunkBoundary(unittest.TestCase):
                 if "http" in line:
                     self.assertIn(url, line)
         self.assertEqual("\n".join(chunks), text)
+
+
+class TestFailuresNeverGoToQQ(unittest.TestCase):
+    """转存失败说明一律不进 QQ 群，只走企业微信/飞书。"""
+
+    def test_raw_text_qq_push_false_skips_qq(self):
+        with mock.patch.object(nt.requests, "post",
+                               return_value=_resp({"retcode": 0})) as post:
+            out = nt.send_raw_text(_cfg(), "【转存失败说明】百度：xxx", qq_push=False)
+        self.assertIsNone(out["qq"])
+        post.assert_not_called()
+
+    def test_failed_summary_skips_qq(self):
+        """failed=True 时即使 QQ 配置齐全且处于常推模式也不推。"""
+        cfg = _cfg(push_mode="always")
+        with mock.patch.object(nt.requests, "post",
+                               return_value=_resp({"retcode": 0})) as post:
+            out = nt.send_notifications(cfg, [], failed=True)
+        self.assertIsNone(out["qq"])
+        post.assert_not_called()

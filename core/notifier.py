@@ -293,7 +293,8 @@ def send_notifications(config, shares, kw=None, failed=False, push_feishu=True):
     feishu_enabled = bool(feishu_cfg.get("enabled"))
     qq_url, _qq_group, _qq_headers = qq_target(config)
     # 摘要路径没有文案触发词上下文：trigger/off 模式下都不推 QQ
-    qq_ok = bool(qq_url) and qq_should_push(config, has_trigger=None)
+    # 失败通知（failed=True）一律绝不进 QQ 群，只走企业微信/飞书。
+    qq_ok = bool(qq_url) and not failed and qq_should_push(config, has_trigger=None)
 
     out = {"wechat": None, "feishu": None, "qq": None}
     if wechat_url:

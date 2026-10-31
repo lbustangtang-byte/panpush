@@ -608,8 +608,10 @@ async def run_from_text(text, save_results=False, push_wechat=False):
                     lines.append(f"原因：{r.get('message') or '未知'}")
                 try:
                     from core.notifier import send_raw_text
+                    # 失败说明一律不推 QQ 群（只走企业微信/飞书），
+                    # 避免把“某某转存失败”这种运维信息发到用户群里。
                     fr = send_raw_text(config, "\n".join(lines),
-                                       qq_push=qq_trigger)
+                                       qq_push=False)
                     if isinstance(fr, dict) and fr.get("wechat"):
                         wechat_result = fr["wechat"]
                 except Exception as e2:
