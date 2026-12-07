@@ -14,14 +14,16 @@ LINK_PATTERNS = [
         r"(https?://"
         r"(?:pan\.quark\.cn|share\.quark\.cn|pan\.quark\.com|share\.quark\.com)"
         r"/s/[a-zA-Z0-9]+"
-        r"(?:[?&][^\s，。、\)\]】]*)?)",
+        # 排除汉字：链接后面常紧跟「替换推送」这类指令（无空格），
+        # 不排除就会被当成 URL 的一部分吞掉，导致触发词丢失。
+        r"(?:[?&][^\s\u4e00-\u9fa5，。、\)\]】]*)?)",
         re.IGNORECASE
     )),
     ("baidu", re.compile(
         r"(https?://"
         r"(?:pan\.baidu\.com|yun\.baidu\.com)"
         r"/(?:s/[a-zA-Z0-9_-]+|share/init\?surl=[a-zA-Z0-9_-]+)"
-        r"(?:[?&][^\s，。、\)\]】#]*)?)",
+        r"(?:[?&][^\s\u4e00-\u9fa5，。、\)\]】#]*)?)",
         re.IGNORECASE
     )),
     # 迅雷（2026-10-29 补）：漏识别比转存失败更危险 ——
@@ -30,7 +32,7 @@ LINK_PATTERNS = [
     # 末尾的 # 是前端锚点，不属于链接本身，用 [^...#] 排除掉。
     ("xunlei", re.compile(
         r"(https?://pan\.xunlei\.com/s/[a-zA-Z0-9_-]+"
-        r"(?:[?&][^\s，。、\)\]】#]*)?)",
+        r"(?:[?&][^\s\u4e00-\u9fa5，。、\)\]】#]*)?)",
         re.IGNORECASE
     )),
 ]
@@ -572,10 +574,17 @@ async def run_from_text(text, save_results=False, push_wechat=False):
         # 推送和历史记录里都不能带出去。
         # 兼容「替换」「替换，另外计时」这类带备注的写法：整行剥掉；
         # 「替换推送」是 QQ 推送的触发词（QQ_PUSH_MODE=trigger 时用），同样剥掉。
-        qq_trigger = "替换推送" in new_text
-        new_text = re.sub(r"(?m)(^|[ \t])(替换推送|替换)[ \t]*[，,、.。!！?？].*$"
-                          r"|(^|[ \t])(替换推送|替换)[ \t]*$",
-                          "", new_text).rstrip()
+        # 用原始输入判定触发词：替换过程中链接会被改写，若指令紧贴链接末尾，
+        # 从改写后的文本里可能已经找不到它了（会漏推 QQ）。
+        qq_trigger = "替换推送" in text
+        new_text = re.sub(
+            # 指令前允许：行首、空格、或链接里的字符（数字/字母/=&#-_）。
+            # 用户常写成「...pwd=m3n4替换推送」，此时前面是数字 4，旧规则剥不掉，
+            # 指令会被原样推到群里。允许的前缀只含链接字符，正文里的
+            #「替换文件」这类中文上下文不会被误伤。
+            r"(?m)(^|[ \t0-9A-Za-z=_&#\-])(?:替换推送|替换)[ \t]*"
+            r"(?:[，,、.。!！?？].*)?$",
+            r"\1", new_text).rstrip()
         push_text = new_text
 
         # 失败的条目不进正文：把「转存失败」占位整行删掉，
