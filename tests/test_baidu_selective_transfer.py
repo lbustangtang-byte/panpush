@@ -428,5 +428,147 @@ class TestInitPageChannel(unittest.TestCase):
         self.assertEqual(net.transfer_file_full.call_args[0][1], "转存资源")
 
 
+class FakeNetworkWritable(FakeNetwork):
+    """写接口可用：能建目录、能移动（delete 被安全验证拦住，用不到）。"""
+
+    def __init__(self, *args, transfer_errno=0, create_errno=0,
+                 move_ok=True, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.transfer_errno = transfer_errno
+        self.create_errno = create_errno
+        self.move_ok = move_ok
+        self.created = []     # 建过的目录名（含探针与暂存目录）
+        self.moved = []       # (path, dest_dir, new_name)
+
+    def create_dir(self, folder_name):
+        self.created.append(folder_name)
+        return self.create_errno
+
+    def move_file(self, path, dest_dir, new_name=None):
+        self.moved.append((path, dest_dir, new_name))
+        return self.move_ok
+
+    def transfer_file_full(self, params_list, folder_name):
+        self.transfers.append((params_list, folder_name))
+        if self.transfer_errno:
+            return {"errno": self.transfer_errno, "info": []}
+        return {"errno": 0,
+                "info": [{"from_fs_id": int(f), "to_fs_id": int(f) + 1000,
+                          "errno": 0} for f in params_list[2]]}
+
+
+class TestWritableTransfer(unittest.TestCase):
+    """写接口可用时回归「整目录转存」：外壳保住、集数齐全。
+
+    背景：平铺模式会给每个剧集留下 16.mp4 / 20.mov 这类通用名，
+    「推送」顶层一旦有同名文件就按“同名不同内容”跳过，直接丢集。
+    整目录转存把整个文件夹搬过去，内部名字不参与顶层冲突判定。
+    """
+
+    def setUp(self):
+        # 探测结果按 (id(network), cookie) 缓存；测试间对象可能复用 id，
+        # 这里强制清空，避免上个用例的结论串味
+        bd._write_cap_cache.update({"key": None, "at": 0.0, "ok": False})
+
+    def test_single_dir_transferred_whole(self):
+        """单目录 + 内部有引流 → 仍然整目录转存，不平铺。"""
+        net = FakeNetworkWritable(
+            share_root=[res("B《玻璃房子》20", 300, isdir=1,
+                            path="/B《玻璃房子》20")],
+            share_children={"/B《玻璃房子》20": [
+                res("1-15", 301, isdir=1, path="/B《玻璃房子》20/1-15"),
+                res("防失联进QQ裙+浮力", 302, isdir=1,
+                    path="/B《玻璃房子》20/防失联进QQ裙+浮力"),
+            ]},
+        )
+        out = bd._selective_transfer_baidu(net, make_config(), 1, 222,
+                                           "转存资源", "B《玻璃房子》20", True)
+
+        self.assertEqual(out["status"], "transferred")
+        self.assertEqual(out["mode"], "single")
+        self.assertEqual(out["names"], ["B《玻璃房子》20"])
+        # 只搬根目录一次，内部条目一个都不单独转存
+        self.assertEqual(len(net.transfers), 1)
+        self.assertEqual(net.transfers[0][0][2], ["300"])
+        # 转存前过滤不再触发（引流交给转存后清理）
+        self.assertEqual(out["skipped"], [])
+
+    def test_probe_moves_itself_to_trash(self):
+        """探测用的临时目录移进暂存区，不留在用户根目录。"""
+        net = FakeNetworkWritable(
+            share_root=[res("C-剧", 310, isdir=1, path="/C-剧")],
+            share_children={"/C-剧": []},
+        )
+        bd._selective_transfer_baidu(net, make_config(), 1, 222,
+                                     "转存资源", "C-剧", True)
+        probes = [n for n in net.created if n.startswith("__wf_probe_")]
+        self.assertEqual(len(probes), 1)
+        self.assertIn(bd._TRASH_DIR, net.created)
+        self.assertIn((f"/{probes[0]}", f"/{bd._TRASH_DIR}", None), net.moved)
+
+    def test_same_name_dir_reused(self):
+        """网盘里已有同名目录（-8）→ 复用旧目录，交给后续清理。"""
+        net = FakeNetworkWritable(
+            share_root=[res("C-剧", 320, isdir=1, path="/C-剧")],
+            share_children={"/C-剧": []},
+            transfer_errno=-8,
+        )
+        out = bd._selective_transfer_baidu(net, make_config(), 1, 222,
+                                           "转存资源", "C-剧", True)
+        self.assertEqual(out["status"], "reused")
+        self.assertEqual(out["names"], ["C-剧"])
+        self.assertIsNone(out.get("fs_ids"))
+
+    def test_write_blocked_falls_back_to_flat(self):
+        """建目录仍 -6 → 自动回退平铺，不能因为探测失败就停工。"""
+        net = FakeNetworkWritable(
+            share_root=[res("C-剧", 330, isdir=1, path="/C-剧")],
+            share_children={"/C-剧": [
+                res("第01集.mp4", 331, size=500 * 1024 * 1024,
+                    path="/C-剧/第01集.mp4"),
+                res("防失联进QQ裙+浮力", 332, isdir=1,
+                    path="/C-剧/防失联进QQ裙+浮力"),
+            ]},
+            create_errno=-6,
+        )
+        out = bd._selective_transfer_baidu(net, make_config(), 1, 222,
+                                           "转存资源", "C-剧", True)
+        self.assertEqual(out["status"], "transferred")
+        # 平铺：下钻后转内部叶子，引流被挡在网盘外
+        self.assertEqual(net.transfers[0][0][2], ["331"])
+        self.assertEqual(out["names"], ["第01集.mp4"])
+        self.assertTrue(out["skipped"])
+
+    def test_cache_avoids_repeated_probe(self):
+        """同一批次内只探测一次，不给百度白送请求。"""
+        net = FakeNetworkWritable(
+            share_root=[res("C-剧", 340, isdir=1, path="/C-剧")],
+            share_children={"/C-剧": []},
+        )
+        bd._selective_transfer_baidu(net, make_config(), 1, 222,
+                                     "转存资源", "C-剧", True)
+        bd._selective_transfer_baidu(net, make_config(), 1, 222,
+                                     "转存资源", "C-剧", True)
+        probes = [n for n in net.created if n.startswith("__wf_probe_")]
+        self.assertEqual(len(probes), 1)
+
+    def test_move_blocked_falls_back_to_flat(self):
+        """能建目录但移不动 → 同样降级平铺，不能把引流带进分享。"""
+        net = FakeNetworkWritable(
+            share_root=[res("C-剧", 350, isdir=1, path="/C-剧")],
+            share_children={"/C-剧": [
+                res("第01集.mp4", 351, size=500 * 1024 * 1024,
+                    path="/C-剧/第01集.mp4"),
+                res("防失联进QQ裙+浮力", 352, isdir=1,
+                    path="/C-剧/防失联进QQ裙+浮力"),
+            ]},
+            move_ok=False,
+        )
+        out = bd._selective_transfer_baidu(net, make_config(), 1, 222,
+                                           "转存资源", "C-剧", True)
+        self.assertEqual(net.transfers[0][0][2], ["351"])
+        self.assertEqual(out["names"], ["第01集.mp4"])
+
+
 if __name__ == "__main__":
     unittest.main()

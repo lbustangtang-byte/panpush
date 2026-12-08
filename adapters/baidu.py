@@ -5,6 +5,7 @@
 """
 import os
 from pathlib import Path
+import hashlib
 import re
 import json
 import time
@@ -366,6 +367,34 @@ class Network:
                 return False
         return True
 
+    def move_file(self, path, dest_dir, new_name=None):
+        """移动单个文件/目录到 dest_dir，返回 True 表示成功。
+
+        为什么不用 delete：delete 在机房 IP 上会被安全验证拦住
+        （errno 132 + authwidget，三种参数写法都一样），而 move 正常。
+        引流清理因此改成「移到暂存目录」，效果等价且可逆。
+
+        目标同名冲突（-8/4）自动加序号重试。
+        """
+        base_name = new_name or os.path.basename(str(path).rstrip("/"))
+        for i in range(3):
+            cur = base_name if i == 0 else f"{base_name}__{i}"
+            item = {"path": path, "dest": dest_dir, "newname": cur}
+            try:
+                j = self._filemanager("move", [item])
+            except Exception as e:  # noqa: BLE001
+                log_print(f"百度移动请求异常: {path} - {e}", "WARNING")
+                return False
+            errno = j.get("errno", -1)
+            if errno == 0:
+                return True
+            if errno in (-8, 4):
+                continue
+            log_print(f"百度移动失败: {path} errno={errno}", "WARNING")
+            return False
+        log_print(f"百度移动失败（同名冲突重试用尽）: {path}", "WARNING")
+        return False
+
     def rename_file(self, path, fs_id, new_name):
         """重命名单个文件/文件夹，返回 True 表示成功。"""
         item = {"path": path, "newname": new_name}
@@ -440,8 +469,19 @@ def parse_response(response):
 
 
 def update_cookie(bdclnd, cookie):
-    cookies_dict = dict(map(lambda it: it.split("=", 1),
-                            filter(None, cookie.split(";"))))
+    """把提码得到的 BDCLND 并入 Cookie。
+
+    浏览器导出的 Cookie 里常见 `; undefined;` 这种没有等号的碎片，
+    直接 dict(...) 会抛 "dictionary update sequence element has length 1"，
+    整条资源就废了。这里先剔除含等号的段再做字典。
+    """
+    pairs = []
+    for seg in (cookie or "").split(";"):
+        seg = seg.strip()
+        if "=" not in seg:
+            continue
+        pairs.append(seg.split("=", 1))
+    cookies_dict = dict(pairs)
     cookies_dict["BDCLND"] = bdclnd
     return ";".join([f"{k}={v}" for k, v in cookies_dict.items()])
 
@@ -507,6 +547,75 @@ def _dir_is_clean_baidu(network, path, filter_cfg, excludes, my_contact,
     return scan(path, 0)
 
 
+# ── 写接口能力探测 ──────────────────────────────────────────────
+# 方案 1（整目录转存保外壳 + 转存后删引流）依赖 /api/create 与
+# /api/filemanager?opera=delete。这两个接口曾被百度按机房 IP 功能级封禁
+# 返回 -6，换 Cookie 后恢复。既然状态会变，就不能写死「能用」或「不能用」，
+# 每次任务开始时实测一次，结果按 Cookie 指纹缓存，过期重测。
+_WRITE_CAP_TTL = 3600
+_write_cap_cache = {"key": None, "at": 0.0, "ok": False}
+
+# 删不掉的引流统一移到这里（根目录，不进任何分享）。
+# 需要定期手动清空——delete 被二次验证拦着，程序删不动。
+_TRASH_DIR = "_引流暂存"
+
+
+def _ensure_trash_dir(network):
+    """确保暂存目录存在；已存在时 create 返回 -8/4，也算成功。"""
+    code = network.create_dir(_TRASH_DIR)
+    ok = code in (0, -8, 4)
+    if not ok:
+        log_print(f"[百度] 暂存目录创建失败 errno={code}，"
+                  f"引流可能无法移出分享", "WARNING")
+    return ok
+
+
+def _write_capability(network, force=False):
+    """探测「建目录 + 移动」是否可用（方案 1 真正依赖的两项能力）。
+
+    注意不是探测 delete：delete 会被百度安全验证单独拦住
+    （errno 132 + authwidget），但 move 不受影响。用 delete 当判据会
+    误判成「写权限不可用」，白白退回丢外壳的平铺模式。
+
+    探测方式：建一个探针目录 → 移进暂存区。探针不留垃圾在根目录。
+    缓存按 network 对象 + Cookie 指纹，只服务同一批次。
+    """
+    headers = getattr(network, "headers", None) or {}
+    fp = hashlib.sha1((headers.get("Cookie") or "").encode()).hexdigest()[:12]
+    key = (id(network), fp)
+    now = time.time()
+    if (not force and _write_cap_cache["key"] == key
+            and now - _write_cap_cache["at"] < _WRITE_CAP_TTL):
+        return bool(_write_cap_cache["ok"])
+
+    create_dir = getattr(network, "create_dir", None)
+    move_file = getattr(network, "move_file", None)
+    ok = False
+    if not callable(create_dir) or not callable(move_file):
+        # 测试替身/降级实现没有写接口 → 按不可用处理，走平铺
+        _write_cap_cache.update({"key": key, "at": now, "ok": False})
+        return False
+
+    probe = f"__wf_probe_{int(now)}__"
+    code = create_dir(probe)
+    if code == 0:
+        if _ensure_trash_dir(network):
+            ok = move_file(f"/{probe}", "/" + _TRASH_DIR)
+        if not ok:
+            log_print(f"[百度] 写接口探测：探针目录建好了但移不走，"
+                      f"请手动清理 /{probe}，本轮按写权限不可用处理",
+                      "WARNING")
+    else:
+        log_print(f"[百度] 写接口探测：建目录返回 {code}"
+                  f"（{'风控中' if code == -6 else '异常'}），"
+                  f"本轮走平铺过滤，外层文件夹不保留", "INFO")
+
+    _write_cap_cache.update({"key": key, "at": now, "ok": ok})
+    if ok:
+        log_print("[百度] 写接口可用：整目录转存保外壳，引流移到暂存区", "INFO")
+    return ok
+
+
 def _selective_transfer_baidu(network, config, shareid, uk, target_folder,
                               file_name, is_dir, root_entries=None):
     """选择性转存：转存前先列分享内容，把引流文件挡在自己网盘外。
@@ -526,6 +635,37 @@ def _selective_transfer_baidu(network, config, shareid, uk, target_folder,
          "names": 分享时应使用的网盘条目名列表（单条目=整目录分享）,
          "skipped": [(path, reason)], "conflicts": [(name, reason)]}
     """
+    # ── 路线一：写接口可用 → 整目录转存，保住外层文件夹 ────────────
+    # 引流目录也会随之进来，但写接口可用就能在分享前删掉。
+    # 优先级高于平铺的原因：平铺会丢外壳，还会因「推送」顶层同名文件
+    # 撞车而丢集数（16.mp4 这类通用名几乎必然冲突）。
+    if is_dir and _write_capability(network):
+        entries = root_entries
+        if entries is None:
+            entries = network.share_list(shareid, uk, None)
+            if isinstance(entries, int):
+                entries = []
+        root_fid = next((e.get("fs_id") for e in (entries or [])
+                         if e.get("server_filename") == file_name), None)
+        if root_fid:
+            j = network.transfer_file_full([shareid, uk, [str(root_fid)]],
+                                           target_folder)
+            errno = j.get("errno")
+            if errno == 0:
+                log_print(f"[百度] 整目录转存（外层文件夹保留，"
+                          f"转存后清理引流）：{file_name}", "INFO")
+                return {"status": "transferred", "mode": "single",
+                        "names": [file_name], "fs_ids": None,
+                        "skipped": [], "conflicts": []}
+            if errno in (-8, 4):
+                # 同名目录已在网盘里 → 复用旧目录，随后照常清理
+                return {"status": "reused", "mode": "single",
+                        "names": [file_name], "fs_ids": None,
+                        "skipped": [], "conflicts": []}
+            log_print(f"[百度] 整目录转存失败 errno={errno}"
+                      f"（{ERROR_CODES.get(errno, '未知')}），回退平铺过滤",
+                      "WARNING")
+
     from core import yinliu_folder as yf
     from core.yinliu_filter import match_empty_dir_bait, match_yinliu, rewrite_contact
 
@@ -757,7 +897,14 @@ def _clean_yinliu_baidu(network, config, top_path, is_dir, size=0):
         return out
 
     def delete_fn(node):
-        return network.delete_file(node["path"])
+        """把引流条目移到暂存目录（不是删除）。
+
+        delete 在机房 IP 上会被百度安全验证拦住（errno 132 + authwidget），
+        move 不受影响。移到 /_引流暂存 后它就不在任何分享里了，效果等价，
+        而且可逆——误判了还能从暂存区挪回来。
+        """
+        _ensure_trash_dir(network)
+        return network.move_file(node["path"], "/" + _TRASH_DIR)
 
     def rename_fn(node, new_name):
         return network.rename_file(node["path"], node.get("id"), new_name)
