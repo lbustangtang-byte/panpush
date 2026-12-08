@@ -37,6 +37,14 @@ DEFAULT_KEYWORDS = [
     "资料库", "资源库", "更多资料", "更多资源", "获取资料",
     "群文件", "进群", "入群", "交流群", "学习群", "粉丝群",
     "客服", "小编", "站长", "整理不易", "整理分享",
+    # ── 2026-12-08 追加：防失联话术 ────────────────────────────────
+    # 实测案例（迅雷「F-《分寸之外》」一类资源里）：
+    #   防失联进QQ裙+浮力 / 防失联进乐开花 V群 / 裙满加：xxx 拉进裙
+    #   / 防失联V裙.jpg
+    # 旧词库只有「qq群/进群/加群」，对方把「群」写成「裙」、「福利」写成
+    # 「浮力」，三个特征全绕过去了，一轮扫 70 个文件删 0 个。
+    # 「防失联」本身是纯引流话术，正经剧集不会这么起名。
+    "防失联", "失联", "备用群", "拉进", "群满", "v群", "q群",
 ]
 
 # 精确匹配名单（2026-10-11 追加）：只有文件名与下列名称「完全相等」时才判为引流。
@@ -84,6 +92,41 @@ DEFAULT_EXTENSIONS = [
     ".txt", ".pdf", ".jpg", ".jpeg", ".png", ".webp", ".gif",
     ".bmp", ".doc", ".docx",
 ]
+
+# ── 谐音归一化（2026-12-08 追加）────────────────────────────────
+# 引流方最常用的绕词手段就是把字写成谐音：
+#   「群」→「裙」  「福利」→「浮力」  「微信」→「薇信/威信/徽信」
+# 只在「匹配前」把名字还原成标准写法，文件本身不重命名、不落盘。
+# 必须成对替换（裙→群 而不是把「裙」当关键词），否则「连衣裙」这种正常
+# 标题会误伤；还原之后仍然要靠「进群 / 加群 / qq群」这些组合词才命中。
+#
+# 分两组的原因：「浮力→福利」不能进强匹配。用户盘里有正经的
+# 「浮力大合集🥩」这类内容目录，而「福利」本身是强关键词，
+# 一旦还原就会把整个合集当广告删掉。所以它只用于「小文件+图片/文本」的
+# 弱关键词判定（那种场景下浮力图基本都是引流图）。
+_STRONG_HOMOPHONE = [
+    ("薇信", "微信"), ("威信", "微信"), ("徽信", "微信"), ("维信", "微信"),
+    ("扣扣", "QQ"),
+    ("裙", "群"), ("羣", "群"), ("囷", "群"),
+]
+_WEAK_HOMOPHONE = [
+    ("浮力", "福利"),
+]
+
+
+def normalize_for_match(name, weak=False):
+    """把谐音写法还原成标准词，仅用于关键词匹配。
+
+    Args:
+        weak: True 时额外还原「浮力→福利」。只给弱关键词判定用，
+              不要用于强匹配，否则「浮力大合集」会被当成广告。
+    """
+    s = str(name or "")
+    pairs = _STRONG_HOMOPHONE + (_WEAK_HOMOPHONE if weak else [])
+    for src, dst in pairs:
+        if src in s:
+            s = s.replace(src, dst)
+    return s
 
 DEFAULT_MAX_SMALL_FILE_BYTES = 5 * 1024 * 1024
 
@@ -183,14 +226,16 @@ def match_empty_dir_bait(name, keywords=None):
     base = os.path.basename(str(name).rstrip("/"))
     if not base:
         return False, ""
+    # 空目录也吃谐音：「防失联进QQ裙」这种一字之差的写法同样要认出来。
+    base_norm = normalize_for_match(base)
 
     for kw in DIR_BAIT_KEYWORDS:
-        if kw and kw in base:
+        if kw and (kw in base or kw in base_norm):
             return True, f"空目录引流话术 '{kw}'"
 
     kws = DEFAULT_KEYWORDS if keywords is None else keywords
     for kw in kws or []:
-        if kw and kw in base:
+        if kw and (kw in base or kw in base_norm):
             return True, f"空目录命中关键词 '{kw}'"
 
     return False, ""
@@ -221,6 +266,8 @@ def match_yinliu(name, size=0,
         return False, ""
 
     base_name = os.path.basename(name)
+    # 谐音还原：只用于下面的关键词判定，base_name 本身保持不变。
+    base_norm = normalize_for_match(base_name)
 
     if extra_excludes:
         for excl in extra_excludes:
@@ -250,7 +297,7 @@ def match_yinliu(name, size=0,
     # （splitext 对 ".png" 返回 (".png","")，判不出空），纯广告文件就漏网了。
     base_root, _ = os.path.splitext(base_name)
     main_name, segs = strip_ad_wrappers(base_root)
-    kw_match_main = kw_pattern.search(main_name or "")
+    kw_match_main = kw_pattern.search(normalize_for_match(main_name or ""))
 
     if kw_match_main:
         return True, f"关键词命中 '{kw_match_main.group(0)}'"
@@ -260,7 +307,7 @@ def match_yinliu(name, size=0,
             return False, ""
 
     # ③ 兜底：对完整文件名匹配（无包裹的、或剥完为空的纯广告名）
-    kw_match = kw_pattern.search(base_name)
+    kw_match = kw_pattern.search(base_norm)
 
     if kw_match:
         reason = f"关键词命中 '{kw_match.group(0)}'"
@@ -275,7 +322,9 @@ def match_yinliu(name, size=0,
         ext = os.path.splitext(base_name)[1].lower()
         if ext in (extensions or DEFAULT_EXTENSIONS):
             for kw in WEAK_KEYWORDS:
-                if kw and kw in base_name:
+                # 原名与谐音还原后的名字都试一遍：
+                # 原名命中「浮力」，还原名命中「福利」。
+                if kw and (kw in base_name or kw in normalize_for_match(base_name, weak=True)):
                     return True, f"谐音/话术 '{kw}'（小文件 {ext}）"
 
     # ④ 激进模式：小体积 + 后缀

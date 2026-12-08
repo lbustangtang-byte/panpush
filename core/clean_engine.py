@@ -55,7 +55,7 @@ def write_record(records: List[Dict[str, Any]], stats: Dict[str, int],
             f.write("-" * 70 + "\n")
             for r in records:
                 if r.get("deleted"):
-                    flag = "[已删除]"
+                    flag = "[已移除]"
                 elif r.get("renamed"):
                     flag = "[已改名]"
                 elif r.get("is_yinliu"):
@@ -169,13 +169,50 @@ def clean_tree(
             log_print(f"[{platform}] 删除异常: {path} - {e}", "WARNING")
         if ok:
             deleted.append(path)
-            log_print(f"[{platform}] 已删除: {path}", "SUCCESS")
+            log_print(f"[{platform}] 已移除: {path}", "SUCCESS")
         else:
             log_print(f"[{platform}] 删除失败: {path}", "WARNING")
         records.append({"path": path, "size": size, "is_dir": is_dir,
                         "is_yinliu": True, "deleted": bool(ok), "renamed": False,
                         "reason": reason})
         return bool(ok)
+
+    def _drop_if_empty_bait(node: Dict[str, Any], count: bool = True) -> bool:
+        """空目录 + 引流话术 → 整条删掉，返回是否已删。
+
+        只允许在「已确认没有子项」时调用：非空目录哪怕名字再像也不动，
+        这是防止误删正课的底线。
+
+        count=False 用于「删空后复检父目录」——那一层已经被统计过，
+        再计一次会让“检查 N 个”虚高。
+        """
+        nonlocal checked
+        from core.yinliu_filter import match_empty_dir_bait
+
+        name = node.get("name") or os.path.basename(node.get("path") or "")
+        path = node.get("path") or name
+        if count:
+            checked += 1
+        if not _excluded(name):
+            bait, why = match_empty_dir_bait(name, keywords)
+            if bait:
+                log_print(f"[{platform}] 发现空引流目录: {path} | {why}", "INFO")
+                try:
+                    ok = delete_fn(node)
+                except Exception as e:  # noqa: BLE001
+                    ok = False
+                    log_print(f"[{platform}] 删除异常: {path} - {e}", "WARNING")
+                if ok:
+                    deleted.append(path)
+                    log_print(f"[{platform}] 已移除空引流目录: {path}", "SUCCESS")
+                records.append({"path": path, "size": 0, "is_dir": True,
+                                "is_yinliu": True, "deleted": bool(ok),
+                                "renamed": False, "reason": why})
+                return bool(ok)
+        records.append({"path": path, "size": 0, "is_dir": True,
+                        "is_yinliu": False, "deleted": False,
+                        "renamed": False, "reason": "空目录"})
+        return False
 
     # 顶层是文件就直接判；是目录就广度优先下钻
     queue: List[Dict[str, Any]] = []
@@ -193,39 +230,24 @@ def clean_tree(
             log_print(f"[{platform}] 列目录失败: {node.get('path')} - {e}", "WARNING")
             continue
 
-        # 空目录 + 引流话术 → 整条删掉。
-        # 这里有 children 已在手，判断「是否为空」是零成本的；
-        # 必须是空目录才删，非空目录哪怕名字再像也不动，防止误删正课。
         if not children:
-            from core.yinliu_filter import match_empty_dir_bait
+            if _drop_if_empty_bait(node):
+                continue
+            continue
 
-            _name = node.get("name") or os.path.basename(node.get("path") or "")
-            checked += 1
-            if not _excluded(_name):
-                _bait, _why = match_empty_dir_bait(_name, keywords)
-                if _bait:
-                    _path = node.get("path") or _name
-                    log_print(f"[{platform}] 发现空引流目录: {_path} | {_why}", "INFO")
-                    try:
-                        _ok = delete_fn(node)
-                    except Exception as e:  # noqa: BLE001
-                        _ok = False
-                        log_print(f"[{platform}] 删除异常: {_path} - {e}", "WARNING")
-                    if _ok:
-                        deleted.append(_path)
-                        log_print(f"[{platform}] 已删除空引流目录: {_path}", "SUCCESS")
-                    records.append({"path": _path, "size": 0, "is_dir": True,
-                                    "is_yinliu": True, "deleted": bool(_ok),
-                                    "renamed": False, "reason": _why})
-                    continue
-            records.append({"path": node.get("path") or _name, "size": 0,
-                            "is_dir": True, "is_yinliu": False, "deleted": False,
-                            "renamed": False, "reason": "空目录"})
-
+        all_removed = True
         for child in children:
             removed = _handle(child)
+            if not removed:
+                all_removed = False
             if child.get("dir") and not removed:
                 queue.append(child)
+
+        # 后置复检：原本非空、但子项被本轮全删光的目录 → 只剩空壳了。
+        # 不补这一步，「防失联进V群」这类目录会留下一个名字仍是广告的空壳，
+        # 分享出去照样难看（里面的二维码虽然删了，目录名还是引流话术）。
+        if all_removed:
+            _drop_if_empty_bait(node, count=False)
 
     log_print(f"[{platform}] 引流清理完成：检查 {checked} 个，删除 {len(deleted)} 个，"
               f"改写联系方式 {len(renamed)} 个", "INFO")

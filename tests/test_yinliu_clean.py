@@ -60,6 +60,48 @@ class TestKeywordRules(unittest.TestCase):
         self.assertFalse(ok)
 
 
+class TestHomophoneAds(unittest.TestCase):
+    """2026-12-08 实测：一整轮 70 个文件删 0 个，因为广告全写成了谐音。
+
+    真实目录（迅雷分享里原样出现）：
+        防失联进QQ裙+浮力        ← 「裙」=群、「浮力」=福利
+        防失联进乐开花 V群
+        裙满加：xcp1217love 拉进裙
+        防失联V裙.jpg
+        🔥防失联请加备用群
+    """
+
+    ADS = [
+        "防失联进QQ裙+浮力",
+        "防失联进乐开花 V群",
+        "裙满加：xcp1217love 拉进裙",
+        "防失联V裙.jpg",
+        "🔥防失联请加备用群",
+    ]
+
+    def test_variant_ads_detected(self):
+        for name in self.ADS:
+            ok, why = match_yinliu(name, 0)
+            self.assertTrue(ok, f"{name!r} 应判为引流（未命中）")
+
+    def test_normal_audio_kept(self):
+        """同一个目录里的正片音频不能跟着被删。"""
+        ok, why = match_yinliu("ost 音频", 0)
+        self.assertFalse(ok, f"ost 音频 被误判: {why}")
+
+    def test_own_flumei_collection_kept(self):
+        """「浮力大合集」是自家内容目录，不能因 浮力→福利 被端掉。"""
+        for name in ("浮力大合集🥩", "G-孤渔归晏1-3季+浮力🥩(6)",
+                     "更多浮力，汛蕾嗖（点点爱动漫）"):
+            ok, why = match_yinliu(name, 0)
+            self.assertFalse(ok, f"{name!r} 被误判为引流: {why}")
+
+    def test_dress_title_kept(self):
+        """「裙」只在组合词里才算，单字不能当关键词。"""
+        ok, _ = match_yinliu("连衣裙的夏天01", 0)
+        self.assertFalse(ok)
+
+
 class TestWeakKeywords(unittest.TestCase):
     """谐音/话术词：只在「小文件 + 图片/文本」上生效。
 
