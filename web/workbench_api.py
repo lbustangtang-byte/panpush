@@ -384,6 +384,62 @@ def _cred_fp(value):
     return hashlib.sha1((value or "").encode("utf-8")).hexdigest()[:12]
 
 
+# 快照保鲜期（秒）。过了这个时间还没复验，"上次通过"就不再算"现在可用"。
+# 只给会过期的登录态设限；企微/飞书是固定 webhook，地址对就一直能发，不设。
+CRED_TTL = {
+    "QUARK_COOKIE": 24 * 3600,
+    "KUAKE_COOKIE": 24 * 3600,
+    "BAIDU_COOKIE": 24 * 3600,
+    "XUNLEI_REFRESH_TOKEN": 24 * 3600,
+}
+
+
+def _age_cn(seconds: int) -> str:
+    if seconds < 3600:
+        return f"{max(1, seconds // 60)} 分钟"
+    if seconds < 86400:
+        return f"{seconds // 3600} 小时"
+    return f"{seconds // 86400} 天"
+
+
+# OneBot 探活结果缓存：页面刷新很频繁，没必要每次都真打一遍。
+_ONEBOT_PROBE = {"key": "", "at": 0.0, "ok": False, "msg": ""}
+
+
+def probe_onebot(url: str, token: str = "", ttl: float = 5.0):
+    """实时问 OneBot「你现在登录的是谁」。
+
+    端口在听 ≠ QQ 在线：NapCat 掉线时 3000 照样 accept 然后 reset，
+    所以必须真发一个 API 请求看它答不答。这也正是之前"显示绿、
+    实际掉线"的根子 —— 健康检查那时只翻快照，从没问过它。
+    """
+    base = (url or "").rstrip("/")
+    key = f"{base}|{token}"
+    now = time.time()
+    if _ONEBOT_PROBE["key"] == key and now - _ONEBOT_PROBE["at"] < ttl:
+        return _ONEBOT_PROBE["ok"], _ONEBOT_PROBE["msg"]
+
+    ok, msg = False, ""
+    try:
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        r = httpx.get(f"{base}/get_login_info", headers=headers, timeout=2.0,
+                      trust_env=False)
+        j = r.json()
+        data = j.get("data") or {}
+        if j.get("retcode") == 0 and data.get("user_id"):
+            ok = True
+            who = data.get("nickname") or data["user_id"]
+            msg = f"QQ 在线：{who}（{data['user_id']}）"
+        else:
+            msg = ("OneBot 未登录，需要扫码" if j.get("retcode") in (100, 102, 1403)
+                   else f"OneBot 返回异常：{j.get('message') or j.get('wording') or j.get('retcode')}")
+    except Exception:  # noqa: BLE001
+        msg = "OneBot 连不上（端口在但无响应，通常已掉线待扫码）"
+
+    _ONEBOT_PROBE.update({"key": key, "at": now, "ok": ok, "msg": msg})
+    return ok, msg
+
+
 def load_cred_status():
     try:
         return json.loads(CRED_STATUS_PATH.read_text(encoding="utf-8"))
@@ -555,26 +611,42 @@ def health():
         v = env.get(key) or ""
         st = status.get(key) or {}
         fresh = bool(v) and st.get("fp") == _cred_fp(v)
+        at = int(st.get("at") or 0) if fresh else 0
+        ttl = CRED_TTL.get(key)
+        age = (int(time.time()) - at) if at else None
+        # 值没改 + 上次通过，但已经放太久：不再给绿灯，退回"未验证"并说明时间。
+        stale = bool(age is not None and ttl and age > ttl)
+        msg = (st.get("msg") or "") if fresh else ""
+        if stale:
+            msg = f"上次验证于 {_age_cn(age or 0)}前，已超过 {ttl // 3600} 小时未复验"
         return {
             "ok": bool(v),
             "len": len(v),
             # 值的指纹：前端用它判断"这个值我已经自动验过了"，换值才重验
             "fp": _cred_fp(v) if v else "",
             "masked": (v[:6] + "…" + v[-4:]) if len(v) > 12 else "",
-            # verified 三态：None=没验过或值被改过，界面显示灰色而不是绿灯
-            "verified": (bool(st.get("ok")) if fresh else None),
-            "message": (st.get("msg") or "") if fresh else "",
-            "checked_at": st.get("at") if fresh else None,
+            # verified 三态：None=没验过 / 值被改过 / 快照过期，界面显示灰色
+            "verified": (bool(st.get("ok")) if fresh and not stale else None),
+            "message": msg,
+            "checked_at": at or None,
+            "age": age,
+            "stale": stale,
         }
 
     def qq_state():
-        """QQ 是"三个字段凑一个通道"，不能套单值那套 cred_state。"""
+        """QQ 是"三个字段凑一个通道"，不能套单值那套 cred_state。
+
+        而且它必须实时探活：NapCat 掉线时端口照常监听，只翻历史快照
+        会出现"灯是绿的、消息发不出去"。这里直接问 /get_login_info。
+        """
         q = (cfg.get("qq") or {})
         url = (q.get("api_url") or "").strip()
         group = str(q.get("group_id") or "").strip()
         ok = bool(q.get("enabled") and url and group)
+        live_ok, live_msg = (None, "")
+        if ok:
+            live_ok, live_msg = probe_onebot(url, q.get("access_token") or "")
         st = status.get("ONEBOT_URL") or {}
-        fresh = ok and st.get("fp") == _cred_fp(url)
         return {
             "ok": ok,
             "enabled": bool(q.get("enabled")),
@@ -585,9 +657,12 @@ def health():
             # 地址要能原样回填到输入框，截断的 masked 会把配置写坏
             "url": url,
             "group_id": group,
-            "verified": (bool(st.get("ok")) if fresh else None),
-            "message": (st.get("msg") or "") if fresh else "",
-            "checked_at": st.get("at") if fresh else None,
+            "verified": live_ok,
+            "message": live_msg,
+            "checked_at": int(time.time()) if ok else None,
+            # 实时结论，前端据此不再走"自动补验"那条路
+            "live": True,
+            "last_snapshot": st.get("at") or None,
         }
 
     # PanSou 健康检查（2 秒超时，避免拖慢页面）

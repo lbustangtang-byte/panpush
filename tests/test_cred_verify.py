@@ -8,6 +8,7 @@
   百度  errno=0 + netdisk_name                                    ← gettemplatevariable 恒返回 -6
   迅雷  invalid_grant / 4126 invalid refresh token
 """
+import time
 import unittest
 from unittest import mock
 
@@ -186,7 +187,7 @@ class TestHealthCredStates(unittest.TestCase):
     def test_verified_true(self):
         d = self._health({"QUARK_COOKIE": self.Q},
                          {"QUARK_COOKIE": {"ok": True, "msg": "夸克登录有效：小明",
-                                           "fp": wb._cred_fp(self.Q), "at": 1}})
+                                           "fp": wb._cred_fp(self.Q), "at": int(time.time())}})
         c = d["creds"]["quark"]["cookie"]
         self.assertTrue(c["ok"])
         self.assertIs(c["verified"], True)
@@ -195,8 +196,67 @@ class TestHealthCredStates(unittest.TestCase):
     def test_verified_false(self):
         d = self._health({"QUARK_COOKIE": self.Q},
                          {"QUARK_COOKIE": {"ok": False, "msg": "code=31001",
-                                           "fp": wb._cred_fp(self.Q), "at": 1}})
+                                           "fp": wb._cred_fp(self.Q), "at": int(time.time())}})
         self.assertIs(d["creds"]["quark"]["cookie"]["verified"], False)
+
+    def test_stale_snapshot_is_not_green(self):
+        """十天前验过的结论不能继续当"现在可用"。
+
+        QQ 就是这么绿了 38 天的：值没改 → 指纹一致 → 一直绿灯。
+        """
+        old = int(time.time()) - 10 * 86400
+        d = self._health({"QUARK_COOKIE": self.Q},
+                         {"QUARK_COOKIE": {"ok": True, "msg": "夸克登录有效：小明",
+                                           "fp": wb._cred_fp(self.Q), "at": old}})
+        c = d["creds"]["quark"]["cookie"]
+        self.assertTrue(c["stale"])
+        self.assertIsNone(c["verified"])
+        self.assertIn("10 天前", c["message"])
+
+    def test_webhook_never_stale(self):
+        """企微/飞书是固定 webhook，不存在过期，别让它变灰。"""
+        old = int(time.time()) - 60 * 86400
+        d = self._health({"WECHAT_WEBHOOK_URL": "https://qyapi.weixin.qq.com/x"},
+                         {"WECHAT_WEBHOOK_URL": {"ok": True, "msg": "地址格式正确",
+                                                 "fp": wb._cred_fp("https://qyapi.weixin.qq.com/x"),
+                                                 "at": old}})
+        c = d["creds"]["wechat"]
+        self.assertFalse(c["stale"])
+        self.assertIs(c["verified"], True)
+
+    def test_qq_probe_offline_is_red(self):
+        """QQ 必须实时问，不能翻快照。掉线时端口还在听，快照永远绿。"""
+        cfg = {"qq": {"enabled": True, "api_url": "http://127.0.0.1:3000",
+                      "group_id": "901795771", "push_mode": "trigger"}}
+        with mock.patch.object(wb, "probe_onebot",
+                               return_value=(False, "OneBot 连不上（端口在但无响应，通常已掉线待扫码）")):
+            with mock.patch.object(wb, "env_read", return_value={}), \
+                 mock.patch.object(wb, "load_cred_status",
+                                   return_value={"ONEBOT_URL": {
+                                       "ok": True, "msg": "QQ 通道可用",
+                                       "fp": wb._cred_fp("http://127.0.0.1:3000"),
+                                       "at": int(time.time()) - 38 * 86400}}), \
+                 mock.patch.object(wb, "load_config", return_value=cfg), \
+                 mock.patch.object(wb, "load_pool", return_value=[]), \
+                 mock.patch("httpx.get", side_effect=RuntimeError("no pansou")):
+                q = self.client.get("/api/workbench/health").get_json()["creds"]["qq"]
+        self.assertIs(q["verified"], False)
+        self.assertIn("掉线", q["message"])
+        self.assertIsNotNone(q["last_snapshot"])
+
+    def test_qq_probe_online_is_green(self):
+        cfg = {"qq": {"enabled": True, "api_url": "http://127.0.0.1:3000",
+                      "group_id": "901795771", "push_mode": "trigger"}}
+        with mock.patch.object(wb, "probe_onebot",
+                               return_value=(True, "QQ 在线：点点（123456）")):
+            with mock.patch.object(wb, "env_read", return_value={}), \
+                 mock.patch.object(wb, "load_cred_status", return_value={}), \
+                 mock.patch.object(wb, "load_config", return_value=cfg), \
+                 mock.patch.object(wb, "load_pool", return_value=[]), \
+                 mock.patch("httpx.get", side_effect=RuntimeError("no pansou")):
+                q = self.client.get("/api/workbench/health").get_json()["creds"]["qq"]
+        self.assertIs(q["verified"], True)
+        self.assertIn("点点", q["message"])
 
     def test_never_verified_is_none(self):
         d = self._health({"QUARK_COOKIE": self.Q}, {})

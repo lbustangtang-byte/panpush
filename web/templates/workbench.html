@@ -697,6 +697,17 @@ async function loadHealth() {
     const c = d.creds, sb = $('#statusbar');
     const pill = (label, state, extra='') =>
       `<span class="pill ${state}"><i></i>${esc(label)}${extra ? ' · ' + esc(extra) : ''}</span>`;
+    // 绿灯必须带时间：只说"已验证"的话，三天前验的也看不出来，
+    // 上次 QQ 掉线三十多天还挂着绿就是这个原因。
+    const ago = (ts) => {
+      if (!ts) return '';
+      const s = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+      if (s < 60) return '刚刚';
+      if (s < 3600) return Math.floor(s / 60) + ' 分钟前';
+      if (s < 86400) return Math.floor(s / 3600) + ' 小时前';
+      return Math.floor(s / 86400) + ' 天前';
+    };
+    const stamp = (o) => (o && o.verified === true ? ago(o.checked_at) : '');
     // 绿灯只代表"验过、真的能用"；只填了没验过是灰灯。
     // 可选通道（QQ）没启用时不该报红 —— 那是"没开"，不是"坏了"。
     const cs = (o, optional) => {
@@ -705,17 +716,22 @@ async function loadHealth() {
     };
     sb.innerHTML = [
       pill('PanSou', d.pansou.ok ? 'on' : 'off', d.pansou.ok ? d.pansou.plugins + ' 插件' : '未启动'),
-      pill('夸克', cs(c.quark.cookie)),
-      pill('百度', cs(c.baidu.cookie)),
-      pill('迅雷', cs(c.xunlei.token)),
-      pill('企微', cs(c.wechat)),
-      pill('QQ', cs(c.qq, true))
+      pill('夸克', cs(c.quark.cookie), stamp(c.quark.cookie)),
+      pill('百度', cs(c.baidu.cookie), stamp(c.baidu.cookie)),
+      pill('迅雷', cs(c.xunlei.token), stamp(c.xunlei.token)),
+      pill('企微', cs(c.wechat), stamp(c.wechat)),
+      pill('QQ', cs(c.qq, true), c.qq && c.qq.verified === true ? '在线'
+        : (c.qq && c.qq.verified === false ? '掉线' : ''))
     ].join('');
 
     const credText = (o) => {
       if (!o || !o.ok) return '未配置';
-      if (o.verified === true) return o.message || '已验证有效';
+      if (o.verified === true) {
+        return (o.message || '已验证有效') + (o.checked_at ? ' · ' + ago(o.checked_at) : '');
+      }
       if (o.verified === false) return o.message || '验证失败（凭证可能已过期）';
+      if (o.stale && o.message) return o.message + '，点「仅验证」复验';
+      if (o.message) return o.message;
       return `已配置 ${o.len} 字符（未验证，可点「仅验证」）`;
     };
     $('#state-quark').textContent = credText(c.quark.cookie);
