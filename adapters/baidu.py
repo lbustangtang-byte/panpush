@@ -388,7 +388,9 @@ class Network:
             errno = j.get("errno", -1)
             if errno == 0:
                 return True
-            if errno in (-8, 4):
+            # 4/-8 同名；12 是百度对目录移动到已有同名条目时返回的另一种
+            # 「已存在」码。三者都要换名重试，否则暂存区有同名就清理失败。
+            if errno in (-8, 4, 12):
                 continue
             log_print(f"百度移动失败: {path} errno={errno}", "WARNING")
             return False
@@ -561,7 +563,21 @@ _TRASH_DIR = "_引流暂存"
 
 
 def _ensure_trash_dir(network):
-    """确保暂存目录存在；已存在时 create 返回 -8/4，也算成功。"""
+    """确保暂存目录存在。
+
+    坑：百度对「已经存在的目录」再调 create 时，并不返回 -8/4，而是
+    悄悄新建一个「原名_YYYYMMDD_HHMMSS」空目录。清理时每个引流条目都会
+    走到这里，结果根目录被堆满 _引流暂存_时间戳 空壳。所以必须先列根
+    目录判断，已存在就直接返回，绝不重复 create。
+    """
+    lister = getattr(network, "get_dir_list", None)
+    if callable(lister):
+        entries = lister("/")
+        if not isinstance(entries, int):
+            for e in (entries or []):
+                if (e.get("server_filename") == _TRASH_DIR
+                        and e.get("isdir")):
+                    return True
     code = network.create_dir(_TRASH_DIR)
     ok = code in (0, -8, 4)
     if not ok:
@@ -635,19 +651,28 @@ def _selective_transfer_baidu(network, config, shareid, uk, target_folder,
          "names": 分享时应使用的网盘条目名列表（单条目=整目录分享）,
          "skipped": [(path, reason)], "conflicts": [(name, reason)]}
     """
-    # ── 路线一：写接口可用 → 整目录转存，保住外层文件夹 ────────────
-    # 引流目录也会随之进来，但写接口可用就能在分享前删掉。
+    # ── 路线一：写接口可用 → 整体转存，保住外层文件夹 ──────────────
+    # 引流目录也会随之进来，但写接口可用就能在分享前移入暂存区。
     # 优先级高于平铺的原因：平铺会丢外壳，还会因「推送」顶层同名文件
     # 撞车而丢集数（16.mp4 这类通用名几乎必然冲突）。
-    if is_dir and _write_capability(network):
+    #
+    # 两种情况都走这里：
+    #   A. 单文件夹 —— 转存那一个文件夹，外壳保留。
+    #   B. 顶层全是文件夹的合集（实测 8 部剧一条链接）—— 逐个文件夹整体
+    #      转存。若走平铺，每个文件夹里的 01.mp4 会被上浮，撞上顶层同名
+    #      文件就整集跳过，8 部剧全丢。整体转存按文件夹名区分，不撞名。
+    if _write_capability(network):
         entries = root_entries
         if entries is None:
             entries = network.share_list(shareid, uk, None)
             if isinstance(entries, int):
                 entries = []
-        root_fid = next((e.get("fs_id") for e in (entries or [])
+        entries = entries or []
+
+        # A. 单文件夹
+        root_fid = next((e.get("fs_id") for e in entries
                          if e.get("server_filename") == file_name), None)
-        if root_fid:
+        if is_dir and root_fid:
             j = network.transfer_file_full([shareid, uk, [str(root_fid)]],
                                            target_folder)
             errno = j.get("errno")
@@ -664,6 +689,41 @@ def _selective_transfer_baidu(network, config, shareid, uk, target_folder,
                         "skipped": [], "conflicts": []}
             log_print(f"[百度] 整目录转存失败 errno={errno}"
                       f"（{ERROR_CODES.get(errno, '未知')}），回退平铺过滤",
+                      "WARNING")
+
+        # B. 合集：顶层全是文件夹（无散文件），且至少两个
+        top_dirs = [e for e in entries if e.get("isdir") == 1]
+        if len(top_dirs) >= 2 and len(top_dirs) == len(entries):
+            fids = [str(e["fs_id"]) for e in top_dirs]
+            j = network.transfer_file_full([shareid, uk, fids], target_folder)
+            errno = j.get("errno")
+            if errno in (0, -8, 4):
+                got = {int(it["from_fs_id"]): int(it["to_fs_id"])
+                       for it in j.get("info") or []
+                       if it.get("errno", 0) == 0 and it.get("from_fs_id")
+                       and it.get("to_fs_id")}
+                dup = {(it.get("path") or "").rsplit("/", 1)[-1]:
+                       int(it.get("fs_id") or 0)
+                       for it in (j.get("duplicated") or {}).get("list") or []}
+                share_names, share_ids = [], []
+                for e in top_dirs:
+                    nm = e.get("server_filename")
+                    tid = got.get(int(e["fs_id"])) or dup.get(nm)
+                    if not tid:
+                        continue
+                    share_names.append(nm)
+                    share_ids.append(tid)
+                    # 转存后逐个清理引流（移到暂存区，可逆）
+                    _clean_yinliu_baidu(network, config,
+                                        f"/{target_folder}/{nm}", True,
+                                        int(e.get("size") or 0))
+                if share_ids:
+                    log_print(f"[百度] 合集整体转存 {len(share_ids)} 个文件夹"
+                              f"（保外壳，引流已移入暂存区）", "INFO")
+                    return {"status": "transferred", "mode": "flat",
+                            "names": share_names, "fs_ids": share_ids,
+                            "skipped": [], "conflicts": []}
+            log_print(f"[百度] 合集整体转存失败 errno={errno}，回退平铺",
                       "WARNING")
 
     from core import yinliu_folder as yf
@@ -830,6 +890,38 @@ def _selective_transfer_baidu(network, config, shareid, uk, target_folder,
                 log_print(f"[百度] 条目转存未确认，跳出分享: {name}", "WARNING")
 
     if not share_fs_ids:
+        # transfer 返回 errno=0（资源已进网盘），但响应的 info/duplicated
+        # 一条 fs_id 映射都没给出来 —— 百度偶发的空映射/改名返回。此时
+        # 绝不能直接判失败，否则文案里链接会被替换成「转存失败」，而资源
+        # 其实已经安安稳稳躺在目标目录里。
+        # 兜底两条（都不依赖 info 映射）：
+        #   1) 根条目是文件夹 → 整目录转存，保外壳和集数（复用 109 兜底思路）；
+        #   2) 否则把已提交转存的名字交给主流程按 name_map 回查 fs_id。
+        if to_transfer:
+            log_print(f"[百度] 转存已提交（{len(to_transfer)} 项）但响应未给出"
+                      "任何 fs_id 映射，启用兜底（资源可能已在网盘）", "WARNING")
+            root_fid = next((e["fs_id"] for e in (root_entries or [])
+                             if e.get("server_filename") == file_name), None) \
+                if is_dir else None
+            if root_fid:
+                j = network.transfer_file_full([shareid, uk, [str(root_fid)]],
+                                               target_folder)
+                errno = j.get("errno")
+                if errno in (0, -8, 4):
+                    log_print("[百度] 兜底整目录转存成功（保外壳+集数）: "
+                              f"{file_name}", "INFO")
+                    return {"status": "transferred" if errno == 0 else "reused",
+                            "mode": "single", "names": [file_name],
+                            "fs_ids": None, "skipped": skipped,
+                            "conflicts": conflicts}
+            # 根条目不是文件夹，或整目录兜底没成：按已提交的名字回查网盘
+            fallback_names = [n for n, _ in transfer_src]
+            if fallback_names:
+                log_print(f"[百度] 按转存名字回查 fs_id（{len(fallback_names)} 项），"
+                          "不判失败", "INFO")
+                return {"status": "transferred", "mode": "flat",
+                        "names": fallback_names, "fs_ids": None,
+                        "skipped": skipped, "conflicts": conflicts}
         log_print("[百度] 分享内容全部命中引流规则，没有可转存的条目", "INFO")
         return {"status": "transferred", "mode": "flat",
                 "names": [], "fs_ids": [],
@@ -903,11 +995,14 @@ def _clean_yinliu_baidu(network, config, top_path, is_dir, size=0):
         move 不受影响。移到 /_引流暂存 后它就不在任何分享里了，效果等价，
         而且可逆——误判了还能从暂存区挪回来。
         """
-        _ensure_trash_dir(network)
         return network.move_file(node["path"], "/" + _TRASH_DIR)
 
     def rename_fn(node, new_name):
         return network.rename_file(node["path"], node.get("id"), new_name)
+
+    # 暂存目录只在清理前确保一次。放进 delete_fn 会对每个条目重复 create，
+    # 而百度对已存在目录再 create 会新建「_引流暂存_时间戳」空壳。
+    _ensure_trash_dir(network)
 
     root = {"path": top_path, "id": None,
             "name": os.path.basename(top_path.rstrip("/")),

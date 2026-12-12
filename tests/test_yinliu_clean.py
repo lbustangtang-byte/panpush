@@ -131,6 +131,20 @@ class TestWeakKeywords(unittest.TestCase):
         ok, _ = match_yinliu("浮力.mp4", 800 * 1024)
         self.assertFalse(ok)
 
+    def test_welfare_episode_video_kept(self):
+        """正剧特辑「中秋福利.mp4」不能因「福利」二字被删（2026-12-09 事故）。
+
+        「福利」是强关键词，曾把《古早主仆虐文》里的正片特辑误删。
+        修复：视频后缀对「福利/浮力」豁免，其余引流话术照常生效。
+        """
+        for name in ("中秋福利.mp4", "情人节福利番外.mkv", "福利特辑.MP4"):
+            ok, _ = match_yinliu(name, 800 * 1024 * 1024)
+            self.assertFalse(ok, f"{name} 是正片，不应判为引流")
+        # 视频文件若同时命中真引流话术，仍要删
+        ok, reason = match_yinliu("中秋福利进QQ群领.mkv", 2 * 1024 * 1024)
+        self.assertTrue(ok)
+        self.assertNotIn("福利", reason)
+
     def test_normal_image_kept(self):
         ok, _ = match_yinliu("封面.jpg", 300 * 1024)
         self.assertFalse(ok)

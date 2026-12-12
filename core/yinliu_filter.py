@@ -276,6 +276,16 @@ def match_yinliu(name, size=0,
 
     if keywords is None:
         keywords = DEFAULT_KEYWORDS
+
+    # 视频文件不因「福利/浮力」二字判引流（2026-12-09 误删修复）。
+    # 正剧特辑常叫「中秋福利.mp4」「XX福利番外.mp4」，这是正片不是广告；
+    # 真正的引流图/ txt 靠「福利」+小文件后缀在 ③.5 弱判定里抓，视频不在此列。
+    # 只针对视频后缀豁免这两个词，其余关键词（防失联/群满/加微信…）照常生效。
+    _video_exts = {".mp4", ".mkv", ".mov", ".avi", ".ts", ".flv",
+                   ".wmv", ".m4v", ".rmvb", ".webm", ".m2ts"}
+    if os.path.splitext(base_name)[1].lower() in _video_exts:
+        keywords = [k for k in keywords if k not in ("福利", "浮力")]
+
     if extensions is None:
         extensions = DEFAULT_EXTENSIONS
     # 配置里没写 max_small_file_bytes 时要回退默认值，

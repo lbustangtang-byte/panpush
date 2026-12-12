@@ -457,6 +457,29 @@ class FakeNetworkWritable(FakeNetwork):
                           "errno": 0} for f in params_list[2]]}
 
 
+class FakeNetworkEmptyMapping(FakeNetworkWritable):
+    """强制走平铺（建目录 -6），且 transfer 第一次返回 errno=0 但零 fs_id 映射。
+
+    复现 1209b 的真实故障：转存其实成功、资源已进网盘，但 info/duplicated
+    全空，旧代码据此判「分享内容全部命中引流」→ 链接被替换成「转存失败」。
+    """
+
+    def __init__(self, *args, **kwargs):
+        kwargs["create_errno"] = -6
+        super().__init__(*args, **kwargs)
+        self.full_calls = 0
+
+    def transfer_file_full(self, params_list, folder_name):
+        self.transfers.append((params_list, folder_name))
+        self.full_calls += 1
+        if self.full_calls == 1:
+            return {"errno": 0, "info": [], "duplicated": {"list": []}}
+        # 兜底整目录转存：正常返回映射
+        return {"errno": 0,
+                "info": [{"from_fs_id": int(f), "to_fs_id": int(f) + 1000,
+                          "errno": 0} for f in params_list[2]]}
+
+
 class TestWritableTransfer(unittest.TestCase):
     """写接口可用时回归「整目录转存」：外壳保住、集数齐全。
 
@@ -492,6 +515,39 @@ class TestWritableTransfer(unittest.TestCase):
         self.assertEqual(net.transfers[0][0][2], ["300"])
         # 转存前过滤不再触发（引流交给转存后清理）
         self.assertEqual(out["skipped"], [])
+
+    def test_multi_folder_collection_transferred_whole(self):
+        """顶层全是文件夹的合集 → 逐个整体转存，不平铺（否则撞名丢集）。
+
+        实测案例：一条分享里 8 部剧（8 个文件夹），每个文件夹内都是
+        01.mp4 / 02.mp4 这类通用名。平铺会把它们上浮到推送顶层，撞上
+        同名文件就整集跳过，8 部剧全丢。整体转存按文件夹名区分不撞名。
+        """
+        net = FakeNetworkWritable(
+            share_root=[
+                res("J《结缘》03", 400, isdir=1, path="/J《结缘》03"),
+                res("F《封建糟粕》28", 410, isdir=1, path="/F《封建糟粕》28"),
+                res("X《献祭给疯批山神后》28-30", 420, isdir=1,
+                    path="/X《献祭给疯批山神后》28-30"),
+            ],
+            share_children={
+                "/J《结缘》03": [res("01.mp4", 401, size=1 << 20)],
+                "/F《封建糟粕》28": [res("01.mp4", 411, size=1 << 20)],
+                "/X《献祭给疯批山神后》28-30": [
+                    res("01.mp4", 421, size=1 << 20),
+                    res("防失联进QQ裙+浮力", 422, isdir=1),
+                ],
+            },
+        )
+        out = bd._selective_transfer_baidu(net, make_config(), 1, 222,
+                                           "转存资源", "J《结缘》03", False)
+        self.assertEqual(out["status"], "transferred")
+        self.assertEqual(out["mode"], "flat")
+        self.assertEqual(len(out["names"]), 3)
+        self.assertEqual(len(out["fs_ids"]), 3)
+        # 一次转存 3 个文件夹，不是把里面的 01.mp4 平铺出来
+        self.assertEqual(len(net.transfers), 1)
+        self.assertEqual(sorted(net.transfers[0][0][2]), ["400", "410", "420"])
 
     def test_probe_moves_itself_to_trash(self):
         """探测用的临时目录移进暂存区，不留在用户根目录。"""
@@ -568,6 +624,69 @@ class TestWritableTransfer(unittest.TestCase):
                                            "转存资源", "C-剧", True)
         self.assertEqual(net.transfers[0][0][2], ["351"])
         self.assertEqual(out["names"], ["第01集.mp4"])
+
+    def test_empty_mapping_single_dir_falls_back_to_whole(self):
+        """零 fs_id 映射 + 单文件夹 → 兜底整目录转存，保外壳和集数。
+
+        1209b 故障回归：旧代码此时返回空 names，导致链接被替换成
+        「转存失败」；修复后应走整目录转存（mode=single, fs_ids=None），
+        让主流程按名回查 fs_id 分享。
+        """
+        net = FakeNetworkEmptyMapping(
+            share_root=[res("C-剧", 360, isdir=1, path="/C-剧")],
+            share_children={"/C-剧": [
+                res("第01集.mp4", 361, size=500 * 1024 * 1024,
+                    path="/C-剧/第01集.mp4"),
+                res("第02集.mp4", 362, size=500 * 1024 * 1024,
+                    path="/C-剧/第02集.mp4"),
+            ]},
+        )
+        out = bd._selective_transfer_baidu(net, make_config(), 1, 222,
+                                           "转存资源", "C-剧", True)
+        self.assertEqual(out["status"], "transferred")
+        self.assertEqual(out["mode"], "single")
+        self.assertEqual(out["names"], ["C-剧"])
+        self.assertIsNone(out["fs_ids"])
+        # 第一次平铺零映射 → 第二次兜底整目录转存
+        self.assertEqual(net.full_calls, 2)
+        self.assertEqual(net.transfers[1][0][2], ["360"])
+
+    def test_empty_mapping_flat_falls_back_to_names(self):
+        """零映射 + 顶层散文件（无单目录可兜底）→ 返回待回查的名字，不判失败。"""
+        net = FakeNetworkEmptyMapping(
+            share_root=[res("第01集.mp4", 370, size=500 * 1024 * 1024),
+                        res("第02集.mp4", 371, size=500 * 1024 * 1024)],
+        )
+        out = bd._selective_transfer_baidu(net, make_config(), 1, 222,
+                                           "转存资源", "第01集.mp4", False)
+        self.assertEqual(out["status"], "transferred")
+        self.assertIsNone(out["fs_ids"])
+        self.assertEqual(out["names"], ["第01集.mp4", "第02集.mp4"])
+        self.assertEqual(net.full_calls, 1)
+
+
+    def test_trash_dir_exists_skips_create(self):
+        """暂存目录已存在时不得再 create（百度会新建 _引流暂存_时间戳 空壳）。
+
+        回归：旧代码每个引流条目都 create 一次「_引流暂存」，百度对已存在
+        目录不报错而是自动建带时间戳的新目录，导致根目录堆满空壳。
+        修复后：根目录已有 _引流暂存 时应直接 move，不再 create。
+        """
+        net = FakeNetworkWritable(
+            share_root=[res("C-剧", 350, isdir=1, path="/C-剧")],
+            share_children={"/C-剧": [
+                res("第01集.mp4", 351, size=500 * 1024 * 1024,
+                    path="/C-剧/第01集.mp4"),
+                res("防失联进QQ裙+浮力", 352, isdir=1,
+                    path="/C-剧/防失联进QQ裙+浮力"),
+            ]},
+            dir_lists={"/": [res("_引流暂存", 999, isdir=1,
+                                 path="/_引流暂存")]},
+        )
+        bd._selective_transfer_baidu(net, make_config(), 1, 222,
+                                     "转存资源", "C-剧", True)
+        self.assertNotIn(bd._TRASH_DIR, net.created)
+        self.assertTrue(any(d == "/" + bd._TRASH_DIR for _, d, _ in net.moved))
 
 
 if __name__ == "__main__":
